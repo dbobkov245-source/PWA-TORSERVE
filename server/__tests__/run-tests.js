@@ -51,5 +51,7 @@ await import('./persistence-routes.test.js')
 await import('./ts-transfer.test.js')
 await import('./torrent-startup.test.js')
 
+await import('./writer-guard.test.js')
+
 // Run all registered tests
 await runTests()

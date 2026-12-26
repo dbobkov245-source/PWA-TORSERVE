@@ -1,3 +1,4 @@
+import { claimPaths, releasePaths, hasSequentialOwner } from './writerGuard.js'
 import process from 'process'
 import fs from 'fs'
 import fsPromises from 'fs/promises'
@@ -110,11 +111,14 @@ export function trackDhtPeerListeners(dht) {
  * Always tear engines down through here — a bare `engine.destroy()` leaks
  * the shared-DHT listener described above.
  */
-export function destroyEngine(engine) {
+export function destroyEngine(engine, onClosed) {
     if (!engine) return
     engine._releaseDhtListeners?.()
     delete engine._releaseDhtListeners
-    engine.destroy()
+    engine.destroy(err => {
+        if (!err) releasePaths(engine)
+        onClosed?.(err)
+    })
 }
 
 // One 'peer' listener per live engine is by design here — Node's default
@@ -635,6 +639,10 @@ export const addTorrent = (magnetURI, skipSave = false) => {
             return reject(new Error('Invalid magnet link: cannot extract infoHash'))
         }
 
+        if (hasSequentialOwner(db.data, infoHash)) {
+            return reject(Object.assign(new Error('TorrServer already owns this download'), { code: 'TS_OWNS_DOWNLOAD' }))
+        }
+
         // Check active engines by infoHash
         for (const engine of engines.values()) {
             if (engine.infoHash?.toLowerCase() === infoHash) {
@@ -729,6 +737,13 @@ export const addTorrent = (magnetURI, skipSave = false) => {
             clearTimeout(engine._noPeerTimeoutId)
             delete engine._noPeerTimeoutId
 
+            try {
+                if (hasSequentialOwner(db.data, infoHash)) throw new Error('TorrServer acquired this download during verification')
+                claimPaths(engine, engine.files || [])
+            } catch (err) {
+                engine.emit('error', err)
+                return
+            }
             console.log('[Torrent] Engine ready:', engine.infoHash)
 
             // ────────────────────────────────────────────────────────
@@ -885,7 +900,7 @@ export const addTorrent = (magnetURI, skipSave = false) => {
     })
 }
 
-export const removeTorrent = (infoHash, forceDestroy = false) => {
+export const removeTorrent = (infoHash, forceDestroy = false, onClosed) => {
     const engine = engines.get(infoHash)
     if (!engine) return false
 
@@ -915,7 +930,8 @@ export const removeTorrent = (infoHash, forceDestroy = false) => {
         })
     } else {
         console.log('Destroying torrent:', infoHash)
-        engine.destroy(() => {
+        destroyEngine(engine, err => {
+            onClosed?.(err)
             console.log('Engine destroyed:', infoHash)
         })
     }

@@ -1,3 +1,4 @@
+import { claimPaths, hasSequentialOwner } from '../writerGuard.js'
 import fs from 'node:fs/promises'
 import vm from 'node:vm'
 import { EventEmitter } from 'node:events'
@@ -5,7 +6,7 @@ import assert from 'node:assert/strict'
 import { test } from './test-runner.js'
 
 // Execute the production addTorrent body with controlled engine events and time.
-async function startup(env = {}, { skipSave = true, saveTorrentToDB = async () => {} } = {}) {
+async function startup(env = {}, { tsDownloads = [], skipSave = true, saveTorrentToDB = async () => {} } = {}) {
     const source = await fs.readFile(new URL('../torrent.js', import.meta.url), 'utf8')
     const body = source.slice(source.indexOf('export const addTorrent ='), source.indexOf('export const removeTorrent =')).replace('export const addTorrent =', 'globalThis.addTorrent =')
     const snapshot = source.slice(source.indexOf('export function getSwarmPeerSnapshot'), source.indexOf('export function getSwarmConnectionLimit')).replace('export function', 'function')
@@ -15,7 +16,7 @@ async function startup(env = {}, { skipSave = true, saveTorrentToDB = async () =
     let sequence = 0
     const context = vm.createContext({
         console: { log() {}, warn() {}, error() {} }, process: { env },
-        engines, pendingEngines, frozenTorrents: new Map(), diskDownloadCache: new Map(), completedCache: new Map(),
+        db: { data: { tsDownloads } }, claimPaths, hasSequentialOwner, engines, pendingEngines, frozenTorrents: new Map(), diskDownloadCache: new Map(), completedCache: new Map(),
         extractInfoHash: () => engine.infoHash, PUBLIC_TRACKERS: [],
         getTorrentStream: () => () => engine, buildTorrentEngineOptions: () => ({}),
         sharedDHT: {}, trackDhtPeerListeners: () => () => {}, destroyEngine: e => e.destroy(),
@@ -134,4 +135,13 @@ test('metadata arriving cancels the no-peer deadline', async () => {
     const { engine, timers } = await startup()
     engine.emit('verifying')
     assert.equal(timerWith(timers, 15_000), undefined)
+})
+
+test('re-adding a saved TorrServer hash never starts a second native engine', async () => {
+    const { promise, timers, pendingEngines } = await startup({}, {
+        skipSave: false, tsDownloads: [{ infoHash: 'A'.repeat(40) }]
+    })
+    await assert.rejects(promise, { code: 'TS_OWNS_DOWNLOAD' })
+    assert.equal(timers.size, 0)
+    assert.equal(pendingEngines.size, 0)
 })

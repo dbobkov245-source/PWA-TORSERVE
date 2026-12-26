@@ -1058,6 +1058,7 @@ app.post('/api/add', async (req, res) => {
         const torrent = await addTorrent(magnet)
         res.json({ infoHash: torrent.infoHash, name: torrent.name })
     } catch (err) {
+        if (err.code === 'TS_OWNS_DOWNLOAD') return res.status(409).json({ error: err.message })
         // Native engine can't reach DHT-only swarms (RU-blocked bootstrap,
         // no MSE encryption). TorrServer resolves the same magnets in
         // seconds — hand the download over instead of failing.

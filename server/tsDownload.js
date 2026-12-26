@@ -12,6 +12,7 @@
  * TorrServer writes sequentially, so restarts resume via Range header.
  */
 
+import { claimPaths, releasePaths } from './writerGuard.js'
 import fs from 'fs'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -428,7 +429,12 @@ async function runJob(config, job) {
         // Order matters: never leave the user with zero engines on a failure.
         await persistJob(job)
         signal.throwIfAborted()
-        removeTorrent(job.infoHash, true)
+        await new Promise((resolve, reject) => {
+            const closing = removeTorrent(job.infoHash, true, err => err ? reject(err) : resolve())
+            if (!closing) resolve()
+        })
+        signal.throwIfAborted()
+        claimPaths(job, job.files, process.env.DOWNLOAD_PATH)
         // Clear every sparse native file before any sequential transfer starts.
         // Persist the phase so interruption halfway through reset is safe to retry.
         if (job.fresh) {
@@ -472,6 +478,8 @@ async function runJob(config, job) {
         await tsRemove(config, job.infoHash)
         notifyTorrentsChanged()
         log.error('Failover download failed', { hash: job.infoHash, error: err.message })
+    } finally {
+        releasePaths(job)
     }
 }
 
@@ -612,6 +620,8 @@ async function watchdogTick(config) {
         if (!hash) continue
 
         if (jobs.has(hash)) continue
+        // Never automatically discard sparse bytes recovered from a collision.
+        if (db.data.writerConflicts?.some(row => row.infoHash?.toLowerCase() === hash)) continue
 
         if (!engineAddedAt.has(hash)) {
             engineAddedAt.set(hash, now)
@@ -652,7 +662,8 @@ export function isTsAvailable() {
 
 export async function restoreTsDownloads(config = getTsConfig()) {
     const persisted = db.data.tsDownloads || []
-    for (const saved of persisted) {
+    for (const row of persisted) {
+        const saved = { ...row, infoHash: row.infoHash.toLowerCase() }
         if (jobs.has(saved.infoHash)) continue
         log.info('Resuming TorrServer download after restart', { hash: saved.infoHash, name: saved.name })
         const job = {

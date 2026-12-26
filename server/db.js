@@ -1,3 +1,4 @@
+import { reconcileDownloads } from './writerGuard.js'
 import { Low } from 'lowdb'
 import { JSONFile } from 'lowdb/node'
 import { safeWrite } from './dbQueue.js'
@@ -62,6 +63,11 @@ db.data.tsDownloads ||= []
 db.data.resume ||= { entries: {}, tombstones: {} }
 db.data.trakt = { ...defaultData.trakt, ...(db.data.trakt || {}) }
 
+const reconciled = reconcileDownloads(db.data)
+if (reconciled !== db.data) {
+    console.warn('[Persistence] Duplicate download owners found; using native piece verification')
+    db.data = reconciled
+}
 await db.write()
 
 export { db, safeWrite }

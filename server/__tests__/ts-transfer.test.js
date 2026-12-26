@@ -1,3 +1,4 @@
+import { claimPaths, releasePaths } from '../writerGuard.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -8,7 +9,7 @@ import { pipeline } from 'node:stream/promises'
 import { test } from './test-runner.js'
 import { safeJoinDownloadPath } from '../utils/filePath.js'
 
-async function fixture(fetchImpl) {
+async function fixture(fetchImpl, removeTorrent = () => false) {
     const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pwa-ts-transfer-'))
     const original = await fs.promises.readFile(new URL('../tsDownload.js', import.meta.url), 'utf8')
     const context = vm.createContext({
@@ -17,8 +18,8 @@ async function fixture(fetchImpl) {
         process: { env: { DOWNLOAD_PATH: directory } },
         logger: { child: () => ({ info() {}, warn() {}, error() {}, debug() {} }) },
         db: { data: { torrents: [], tsDownloads: [] } }, safeWrite: async () => {},
-        safeJoinDownloadPath, fetch: fetchImpl,
-        getAllTorrents: () => [], removeTorrent: () => true, notifyTorrentsChanged() {}
+        claimPaths, releasePaths, safeJoinDownloadPath, fetch: fetchImpl,
+        getAllTorrents: () => [], removeTorrent, notifyTorrentsChanged() {}
     })
     vm.runInContext(original.slice(original.indexOf('const log =')).replace(/^export /gm, ''), context)
     const api = vm.runInContext('({ downloadFileFromTs, watchdogTick, jobs, getTsConfig, startFailover, removeTsJob })', context)
@@ -171,4 +172,29 @@ test('TorrServer metadata name replaces the magnet dn placeholder', async () => 
         assert.equal(current.status, 'done')
         assert.equal(current.name, 'Coyote.vs.Acme.2026.mkv')
     } finally { await f.dispose() }
+})
+
+test('TorrServer waits for native store close and never resets a path held by another hash', async () => {
+    let close, writes = 0
+    const f = await fixture(async (url, options) => {
+        if (url.includes('/stream/')) { writes++; return new Response('0123456789') }
+        const action = JSON.parse(options.body).action
+        return Response.json(action === 'get' ? { file_stats: [{ ...file, id: 1 }] } : {})
+    }, (hash, force, done) => { close = done; return true })
+    const owner = {}
+    try {
+        const target = path.join(f.directory, file.path)
+        await fs.promises.writeFile(target, 'protected')
+        claimPaths(owner, [file], f.directory)
+        const hash = 'c'.repeat(40)
+        const current = await f.startFailover({ infoHash: hash, magnet: 'magnet:?xt=urn:btih:' + hash })
+        for (let i = 0; i < 50 && !close; i++) await new Promise(r => setTimeout(r, 5))
+        assert.equal(current.status, 'downloading')
+        assert.equal(await fs.promises.readFile(target, 'utf8'), 'protected')
+        close()
+        for (let i = 0; i < 50 && current.status !== 'error'; i++) await new Promise(r => setTimeout(r, 5))
+        assert.match(current.error, /already owned/)
+        assert.equal(writes, 0)
+        assert.equal(await fs.promises.readFile(target, 'utf8'), 'protected')
+    } finally { releasePaths(owner); await f.dispose() }
 })
