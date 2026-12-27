@@ -9,7 +9,7 @@ import { pipeline } from 'node:stream/promises'
 import { test } from './test-runner.js'
 import { safeJoinDownloadPath } from '../utils/filePath.js'
 
-async function fixture(fetchImpl, removeTorrent = () => false) {
+async function fixture(fetchImpl, removeTorrent = () => false, native = []) {
     const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pwa-ts-transfer-'))
     const original = await fs.promises.readFile(new URL('../tsDownload.js', import.meta.url), 'utf8')
     const context = vm.createContext({
@@ -19,7 +19,7 @@ async function fixture(fetchImpl, removeTorrent = () => false) {
         logger: { child: () => ({ info() {}, warn() {}, error() {}, debug() {} }) },
         db: { data: { torrents: [], tsDownloads: [] } }, safeWrite: async () => {},
         claimPaths, releasePaths, safeJoinDownloadPath, fetch: fetchImpl,
-        getAllTorrents: () => [], removeTorrent, notifyTorrentsChanged() {}
+        getAllTorrents: () => native, invalidateStatusCache() {}, isStreamActive: () => false, removeTorrent, notifyTorrentsChanged() {}
     })
     vm.runInContext(original.slice(original.indexOf('const log =')).replace(/^export /gm, ''), context)
     const api = vm.runInContext('({ downloadFileFromTs, watchdogTick, jobs, getTsConfig, startFailover, removeTsJob })', context)
@@ -197,4 +197,24 @@ test('TorrServer waits for native store close and never resets a path held by an
         assert.equal(writes, 0)
         assert.equal(await fs.promises.readFile(target, 'utf8'), 'protected')
     } finally { releasePaths(owner); await f.dispose() }
+})
+
+test('automatic handoff rechecks native progress after metadata without touching the file', async () => {
+    const infoHash = 'd'.repeat(40)
+    let removals = 0
+    const f = await fixture(async (url, options) => {
+        if (JSON.parse(options.body).action === 'get') {
+            return new Response(JSON.stringify({ file_stats: [{ path: file.path, length: 10, id: 1 }] }))
+        }
+        return new Response('{}')
+    }, () => { removals++; return false }, [{ infoHash, totalSize: 10, downloaded: 4, progress: 0.4 }])
+    try {
+        const target = path.join(f.directory, file.path)
+        await fs.promises.writeFile(target, '0123')
+        await f.startFailover({ infoHash, magnet: 'magnet:?xt=urn:btih:' + infoHash, automatic: true })
+        for (let i = 0; i < 100 && f.jobs.has(infoHash); i++) await new Promise(resolve => setTimeout(resolve, 5))
+        assert.equal(f.jobs.has(infoHash), false)
+        assert.equal(removals, 0)
+        assert.equal(await fs.promises.readFile(target, 'utf8'), '0123')
+    } finally { await f.dispose() }
 })

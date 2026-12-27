@@ -21,6 +21,7 @@ import { db, safeWrite } from './db.js'
 import { safeJoinDownloadPath } from './utils/filePath.js'
 import {
     getAllTorrents,
+    invalidateStatusCache,
     removeTorrent,
     notifyTorrentsChanged
 } from './torrent.js'
@@ -71,7 +72,9 @@ export function evaluateDownloadFailover(item, config = getTsConfig()) {
     // Metadata not resolved yet → nothing to compare, let native keep trying
     if (!item.totalSize) return false
     if (item.streaming) return false
-    if ((item.progress || 0) >= config.maxProgress) return false
+    // A sequential transfer replaces the sparse file. Automatic failover
+    // must never spend existing progress, even on a momentary speed dip.
+    if (item.downloaded > 0 || item.progress > 0 || config.maxProgress <= 0) return false
     const ageMs = item.ageMs || 0
     if (item.connectedPeers === 0 && ageMs >= config.zeroPeerGraceMs) return true
     if (ageMs < config.graceMs) return false
@@ -425,6 +428,21 @@ async function runJob(config, job) {
         job.totalSize = videos.reduce((sum, f) => sum + f.length, 0)
         job.written = 0
 
+        // Metadata resolution can take seconds. Recheck immediately before
+        // persisting the handoff, even for retries of an automatic attempt.
+        if (job.automatic) {
+            invalidateStatusCache()
+            const native = getAllTorrents().find(row => row.infoHash?.toLowerCase() === job.infoHash)
+            if (!native || !evaluateDownloadFailover({
+                ...native, ageMs: Date.now() - engineAddedAt.get(job.infoHash),
+                streaming: isStreamActive(job.infoHash)
+            }, config)) {
+                jobs.delete(job.infoHash)
+                notifyTorrentsChanged()
+                return
+            }
+        }
+
         // TorrServer confirmed working — now release the native engine.
         // Order matters: never leave the user with zero engines on a failure.
         await persistJob(job)
@@ -434,6 +452,7 @@ async function runJob(config, job) {
             if (!closing) resolve()
         })
         signal.throwIfAborted()
+        job.automatic = false
         claimPaths(job, job.files, process.env.DOWNLOAD_PATH)
         // Clear every sparse native file before any sequential transfer starts.
         // Persist the phase so interruption halfway through reset is safe to retry.
@@ -504,6 +523,7 @@ export async function startFailover(item, config = getTsConfig()) {
         peers: 0,
         status: 'downloading',
         error: null,
+        automatic: item.automatic === true,
         fresh: true, // discard sparse native partials before writing
         startedAt: Date.now()
     }
@@ -645,7 +665,7 @@ async function watchdogTick(config) {
                 name: item.name,
                 speedKBs: Math.round((item.downloadSpeed || 0) / 1024)
             })
-            await startFailover({ ...candidate, magnet }, config)
+            await startFailover({ ...candidate, magnet, automatic: true }, config)
         }
     }
 
