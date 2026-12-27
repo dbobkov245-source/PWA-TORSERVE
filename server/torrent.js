@@ -1,3 +1,4 @@
+import { claimPaths, releasePaths, hasSequentialOwner } from './writerGuard.js'
 import process from 'process'
 import fs from 'fs'
 import fsPromises from 'fs/promises'
@@ -110,11 +111,14 @@ export function trackDhtPeerListeners(dht) {
  * Always tear engines down through here — a bare `engine.destroy()` leaks
  * the shared-DHT listener described above.
  */
-export function destroyEngine(engine) {
+export function destroyEngine(engine, onClosed) {
     if (!engine) return
     engine._releaseDhtListeners?.()
     delete engine._releaseDhtListeners
-    engine.destroy()
+    engine.destroy(err => {
+        if (!err) releasePaths(engine)
+        onClosed?.(err)
+    })
 }
 
 // One 'peer' listener per live engine is by design here — Node's default
@@ -256,7 +260,7 @@ export function getTorrentConnections(env = process.env) {
 
     const parsed = parseInt(raw, 10)
     if (!Number.isFinite(parsed) || parsed <= 0) return SAFE_TORRENT_CONNECTIONS
-    return Math.max(parsed, SAFE_TORRENT_CONNECTIONS)
+    return parsed
 }
 
 export function getTorrentDhtMode(env = process.env) {
@@ -303,14 +307,15 @@ export function getSwarmConnectionLimit(swarm) {
     return Number.isFinite(parsed) && parsed > 0 ? parsed : 0
 }
 
-export function setSwarmConnectionLimit(swarm, connections) {
+export function setSwarmConnectionLimit(swarm, connections, env = process.env) {
     const parsed = parseInt(connections, 10)
     if (!swarm || !Number.isFinite(parsed) || parsed <= 0) {
         return getSwarmConnectionLimit(swarm)
     }
 
-    swarm.size = parsed
-    return parsed
+    const ceiling = parseInt(env.TORRENT_CONNECTIONS, 10)
+    swarm.size = ceiling > 0 ? Math.min(parsed, ceiling) : parsed
+    return swarm.size
 }
 
 export function recoverSwarm(engine) {
@@ -635,6 +640,10 @@ export const addTorrent = (magnetURI, skipSave = false) => {
             return reject(new Error('Invalid magnet link: cannot extract infoHash'))
         }
 
+        if (hasSequentialOwner(db.data, infoHash)) {
+            return reject(Object.assign(new Error('TorrServer already owns this download'), { code: 'TS_OWNS_DOWNLOAD' }))
+        }
+
         // Check active engines by infoHash
         for (const engine of engines.values()) {
             if (engine.infoHash?.toLowerCase() === infoHash) {
@@ -729,6 +738,13 @@ export const addTorrent = (magnetURI, skipSave = false) => {
             clearTimeout(engine._noPeerTimeoutId)
             delete engine._noPeerTimeoutId
 
+            try {
+                if (hasSequentialOwner(db.data, infoHash)) throw new Error('TorrServer acquired this download during verification')
+                claimPaths(engine, engine.files || [])
+            } catch (err) {
+                engine.emit('error', err)
+                return
+            }
             console.log('[Torrent] Engine ready:', engine.infoHash)
 
             // ────────────────────────────────────────────────────────
@@ -885,7 +901,7 @@ export const addTorrent = (magnetURI, skipSave = false) => {
     })
 }
 
-export const removeTorrent = (infoHash, forceDestroy = false) => {
+export const removeTorrent = (infoHash, forceDestroy = false, onClosed) => {
     const engine = engines.get(infoHash)
     if (!engine) return false
 
@@ -915,7 +931,8 @@ export const removeTorrent = (infoHash, forceDestroy = false) => {
         })
     } else {
         console.log('Destroying torrent:', infoHash)
-        engine.destroy(() => {
+        destroyEngine(engine, err => {
+            onClosed?.(err)
             console.log('Engine destroyed:', infoHash)
         })
     }
@@ -1261,9 +1278,11 @@ export const boostTorrent = (infoHash) => {
     console.log(`[Turbo] Current connections: ${engine.swarm.wires?.length || 0}/${currentMax}`)
 
     let shouldRecover = false
-    if (currentMax < SPEED_MODES.turbo) {
-        console.log(`[Turbo] 🚀 Boosting connections for ${infoHash}: ${currentMax} -> ${SPEED_MODES.turbo}`)
-        setSwarmConnectionLimit(engine.swarm, SPEED_MODES.turbo)
+    const boostLimit = process.env.TORRENT_CONNECTIONS
+        ? Math.min(SPEED_MODES.turbo, getTorrentConnections()) : SPEED_MODES.turbo
+    if (currentMax < boostLimit) {
+        console.log(`[Turbo] 🚀 Boosting connections for ${infoHash}: ${currentMax} -> ${boostLimit}`)
+        setSwarmConnectionLimit(engine.swarm, boostLimit)
         shouldRecover = true
     } else {
         console.log(`[Turbo] Already boosted (${currentMax}), skipping`)
@@ -1289,13 +1308,14 @@ const SPEED_MODES = {
 }
 
 export const setSpeedMode = (mode) => {
-    const connections = SPEED_MODES[mode] || SPEED_MODES.balanced
+    const requested = SPEED_MODES[mode] || SPEED_MODES.balanced
+    const connections = process.env.TORRENT_CONNECTIONS ? Math.min(requested, getTorrentConnections()) : requested
     const uniqueEngines = new Set(engines.values())
 
     for (const engine of uniqueEngines) {
         if (engine.swarm) {
-            setSwarmConnectionLimit(engine.swarm, connections)
-            console.log(`[SpeedMode] Set ${engine.infoHash?.slice(0, 8)} to ${mode} (${connections} connections)`)
+            const applied = setSwarmConnectionLimit(engine.swarm, connections)
+            console.log(`[SpeedMode] Set ${engine.infoHash?.slice(0, 8)} to ${mode} (${applied} connections)`)
         }
     }
 

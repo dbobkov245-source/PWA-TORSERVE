@@ -22,7 +22,7 @@ const config = {
 function makeItem(overrides = {}) {
     return {
         infoHash: 'abc123',
-        progress: 0.01,
+        progress: 0,
         isReady: false,
         totalSize: 5 * 1024 ** 3,
         downloadSpeed: 100 * 1024,
@@ -171,10 +171,12 @@ test('startDirectTsDownload explains why it cannot take over', async () => {
 // throw away most of a film. Measured 2026-09-24: the native engine routinely sits
 // at 0 connected peers of 77 known while TorrServer reaches 23 on the same swarm.
 
-test('evaluateDownloadFailover keeps a download that is already half done', () => {
+test('evaluateDownloadFailover preserves any native progress, including one low speed sample', () => {
     expect(evaluateDownloadFailover(makeItem({ progress: 0.5 }), config)).toBe(false)
     expect(evaluateDownloadFailover(makeItem({ progress: 0.995 }), config)).toBe(false)
-    expect(evaluateDownloadFailover(makeItem({ progress: 0.49 }), config)).toBe(true)
+    expect(evaluateDownloadFailover(makeItem({ progress: 0.49 }), config)).toBe(false)
+    expect(evaluateDownloadFailover(makeItem({ progress: 0.334, downloadSpeed: 640 * 1024 }), config)).toBe(false)
+    expect(evaluateDownloadFailover(makeItem({ downloaded: 1, connectedPeers: 0 }), config)).toBe(false)
 })
 
 test('evaluateDownloadFailover never migrates a torrent that is being watched', () => {

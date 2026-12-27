@@ -9,6 +9,7 @@
  * migration, TorrServer never reported files, Vimu errored, the user deleted it.
  */
 
+import { claimPaths, releasePaths } from '../writerGuard.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -28,8 +29,8 @@ async function fixture(fetchImpl) {
         process: { env: { DOWNLOAD_PATH: directory } },
         logger: { child: () => ({ info() {}, warn() {}, error() {}, debug() {} }) },
         db: { data: { torrents: [], tsDownloads: [] } }, safeWrite: async () => {},
-        safeJoinDownloadPath, fetch: fetchImpl,
-        getAllTorrents: () => [], removeTorrent: () => true, notifyTorrentsChanged() {}
+        claimPaths, releasePaths, safeJoinDownloadPath, fetch: fetchImpl,
+        getAllTorrents: () => [], removeTorrent: () => false, notifyTorrentsChanged() {}
     })
     vm.runInContext(original.slice(original.indexOf('const log =')).replace(/^export /gm, ''), context)
     const api = vm.runInContext('({ jobs, getTsConfig, startFailover, removeTsJob, getActiveTsJob, isTsJobPending })', context)
