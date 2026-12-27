@@ -168,11 +168,11 @@ test('getTorrentUploadSlots uses protocol-friendly default and respects env over
     expect(getTorrentUploadSlots({ TORRENT_UPLOAD_SLOTS: '0' })).toBe(0)
 })
 
-test('getTorrentConnections uses a safe startup floor and respects higher overrides', async () => {
+test('getTorrentConnections respects explicit startup limits', async () => {
     const { getTorrentConnections } = await import('../torrent.js')
 
     expect(getTorrentConnections({})).toBe(55)
-    expect(getTorrentConnections({ TORRENT_CONNECTIONS: '30' })).toBe(55)
+    expect(getTorrentConnections({ TORRENT_CONNECTIONS: '30' })).toBe(30)
     expect(getTorrentConnections({ TORRENT_CONNECTIONS: '65' })).toBe(65)
     expect(getTorrentConnections({ TORRENT_CONNECTIONS: 'bad' })).toBe(55)
 })
@@ -183,7 +183,8 @@ test('swarm connection limit helpers use swarm.size rather than phantom maxConne
     const swarm = { size: 20, maxConnections: 999 }
 
     expect(getSwarmConnectionLimit(swarm)).toBe(20)
-    expect(setSwarmConnectionLimit(swarm, 65)).toBe(65)
+    expect(setSwarmConnectionLimit(swarm, 100, { TORRENT_CONNECTIONS: '30' })).toBe(30)
+    expect(setSwarmConnectionLimit(swarm, 65, {})).toBe(65)
     expect(swarm.size).toBe(65)
     expect(swarm.maxConnections).toBe(999)
 })

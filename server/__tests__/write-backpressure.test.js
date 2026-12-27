@@ -59,7 +59,7 @@ test('a disk slower than the swarm does not queue more than the write budget in 
     fs.writeFileSync(path.join(seedDir, 'movie.mkv'), crypto.randomBytes(PIECE * PIECES))
     const torrent = buildTorrent(path.join(seedDir, 'movie.mkv'))
 
-    const torrentStream = getTorrentStream({ TORRENT_MAX_REQUESTS: '32', TORRENT_MAX_PENDING_WRITE_MB: '4' })
+    const torrentStream = getTorrentStream({ TORRENT_MAX_REQUESTS: '32', TORRENT_MAX_PENDING_WRITE_MB: '4', TORRENT_PIECE_BUDGET_MB: '3' })
     const port = 20000 + Math.floor(Math.random() * 20000)
     const seeder = torrentStream(torrent, { path: seedDir, verify: true, dht: false, tracker: false, uploads: 10 })
     const leecher = torrentStream(torrent, {
@@ -70,7 +70,7 @@ test('a disk slower than the swarm does not queue more than the write budget in 
     const seederReady = new Promise((resolve) => seeder.once('ready', resolve))
     const leecherReady = new Promise((resolve) => leecher.once('ready', resolve))
 
-    let peakQueued = 0
+    let peakQueued = 0, peakReserved = 0
     try {
         await seederReady
         seeder.listen(port)
@@ -83,6 +83,7 @@ test('a disk slower than the swarm does not queue more than the write budget in 
             const sample = setInterval(() => {
                 let queued = 0
                 for (const buf of leecher.store.mem) if (buf) queued += buf.length
+                peakReserved = Math.max(peakReserved, leecher.reservedPieceBytes)
                 peakQueued = Math.max(peakQueued, queued)
                 if (leecher.bitfield && Array.from({ length: PIECES }, (_, i) => leecher.bitfield.get(i)).every(Boolean) && queued === 0) {
                     clearInterval(sample); clearTimeout(deadline); resolve()
@@ -95,8 +96,9 @@ test('a disk slower than the swarm does not queue more than the write budget in 
         await fs.promises.rm(dir, { recursive: true, force: true })
     }
 
-    // Budget 4MB; in-flight requests may land a few more pieces before the gate bites.
-    assert.ok(peakQueued <= 12 * PIECE, `queued ${peakQueued / PIECE} pieces in memory, budget is 4`)
+    assert.equal(peakReserved, 3 * PIECE)
+    assert.equal(leecher.reservedPieceBytes, 0)
+    assert.ok(peakQueued <= 3 * PIECE, `queued ${peakQueued / PIECE} pieces in memory, pool is 3`)
 })
 
 test('the pending-write budget defaults to 64MB and reads TORRENT_MAX_PENDING_WRITE_MB', async () => {
@@ -104,4 +106,33 @@ test('the pending-write budget defaults to 64MB and reads TORRENT_MAX_PENDING_WR
     assert.equal(getTorrentMaxPendingWriteBytes({}), 64 * 1048576)
     assert.equal(getTorrentMaxPendingWriteBytes({ TORRENT_MAX_PENDING_WRITE_MB: '16' }), 16 * 1048576)
     assert.equal(getTorrentMaxPendingWriteBytes({ TORRENT_MAX_PENDING_WRITE_MB: 'junk' }), 64 * 1048576)
+})
+
+test('incomplete pieces share one budget across peers and engines until disk completion', async () => {
+    const { createPiecePool } = await import('../torrentStreamRuntime.js')
+    const attach = createPiecePool(64 * PIECE)
+    const a = {}, b = {}
+    let resumed = 0
+    const first = attach(a, () => {}, () => false)
+    const second = attach(b, () => resumed++, () => false)
+    try {
+        for (let i = 0; i < 6; i++) assert.equal(first.reserve(i, 16 * PIECE), i < 4)
+        assert.equal(first.reserve(0, 16 * PIECE), true)
+        assert.equal(a.reservedPieceBytes, 64 * PIECE)
+        assert.equal(second.reserve(0, PIECE), false)
+        first.writing(0)
+        first.close()
+        assert.equal(a.reservedPieceBytes, 16 * PIECE)
+        await new Promise(resolve => setImmediate(resolve))
+        assert.equal(resumed, 1)
+        assert.equal(second.reserve(0, 64 * PIECE), false)
+        first.release(0)
+        first.release(0)
+        assert.equal(a.reservedPieceBytes, 0)
+        assert.equal(second.reserve(0, 80 * PIECE), true)
+        assert.equal(second.reserve(1, PIECE), false)
+    } finally {
+        first.close()
+        second.close()
+    }
 })

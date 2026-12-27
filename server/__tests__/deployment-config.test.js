@@ -35,7 +35,9 @@ test('synology compose keeps torrent networking reachable', () => {
         expect(synologyCompose).toContain('TORRENT_UTP=0')
         expect(synologyCompose).toContain('TORRENT_DHT_MODE=internal')
         expect(synologyCompose).toContain('TORRENT_CONNECTIONS=55')
-        expect(synologyCompose).toContain('TORRENT_MAX_REQUESTS=32')
+        for (const setting of ['MAX_REQUESTS=12', 'MAX_PENDING_WRITE_MB=16', 'PIECE_BUDGET_MB=64', 'UPLOAD_SLOTS=2']) {
+            expect(synologyCompose).toContain('TORRENT_' + setting)
+        }
         return
     }
 
